@@ -14,10 +14,6 @@ struct _qFP16_intern_s //skipcq: CXX-E2000
 {
     const qFP16_t
     exp_max,
-    f_2,                    /* [ 2 ] */
-    f_3,                    /* [ 3 ] */
-    f_16,                   /* [ -16 ] */
-    f_100,                  /* [ 100 ] */
     f_6_5;                  /* [ 6.5 ] */
     const float one_fp16_f; /* [ 1/65536 ] */
     const double one_fp16_d;/* [ 1/65536 ] */
@@ -29,10 +25,6 @@ struct _qFP16_intern_s //skipcq: CXX-E2000
 
 static const struct _qFP16_intern_s intern = { //skipcq: CXX-E2000
     /*exp_max*/         681391,
-    /*f_2*/             131072,
-    /*f_3*/             196608,
-    /*f_16*/            1048576,
-    /*f_100*/           6553600,
     /*f_6_5*/           425984,
     /*one_fp16_f*/      0.0000152587890625F,
     /*one_fp16_d*/      0.0000152587890625,
@@ -72,8 +64,9 @@ static qFP16_Settings_t *fp = &fp_default; //skipcq: CXX-W2009
 
 /*! @endcond  */
 
-static qFP16_t qFP16_rs( const qFP16_t x );
-static qFP16_t qFP16_log2i( qFP16_t x );
+static uint32_t qFP16_clz32( uint32_t x );
+static int64_t qFP16_log_mantissa_q31( const uint32_t m );
+static qFP16_t qFP16_q31_to_fp( const int64_t val );
 static char *qFP16_itoa( char *buf,
                          uint32_t scale,
                          uint32_t value,
@@ -248,48 +241,16 @@ qFP16_t qFP16_Mul( const qFP16_t x,
                    const qFP16_t y )
 {
     qFP16_t retValue = qFP16.overflow;
-    int32_t a, c, ac, adcb, mulH;
-    uint32_t b, d, bd, tmp, mulL;
-    /*cstat -MISRAC2012-Rule-10.3*/
-    /*cppcheck-suppress misra-c2012-10.1 */
-    a = ( x >> 16 );
-    /*cppcheck-suppress misra-c2012-10.1 */
-    c = ( y >> 16 );
-    b = ( x & 0xFFFF );
-    d = ( y & 0xFFFF );
-    /*cstat +MISRAC2012-Rule-10.3*/
-    ac = a*c;
-    /*cppcheck-suppress misra-c2012-10.8 */
-    adcb = (int32_t)( ( (uint32_t)a*d ) + ( (uint32_t)c*b ) );
-    bd = b*d;
-    /*cppcheck-suppress misra-c2012-10.1 */
-    mulH = ac + ( adcb >> 16 );
-    tmp = (uint32_t)adcb << 16;
-    mulL = bd + tmp;
-    if ( mulL < bd ) {
-        ++mulH;
-    }
-    /*cppcheck-suppress misra-c2012-10.6 */
-    a = ( mulH < 0 ) ? -1 : 0;
-    /*cppcheck-suppress misra-c2012-10.1 */
-    if ( a == ( mulH >> 15 ) ) {
-        if ( 1U == fp->rounding ) {
-            uint32_t tmp2;
+    int64_t product = (int64_t)x * (int64_t)y;
+    int64_t shifted;
 
-            tmp2 = mulL;
-            mulL -= (uint32_t)qFP16.one_half;
-            mulL -= (uint32_t)mulH >> 31;
-            if ( mulL > tmp2 ) {
-                --mulH;
-            }
-            /*cppcheck-suppress misra-c2012-10.1 */
-            retValue = (qFP16_t)( mulH << 16 ) | (qFP16_t)( mulL >> 16 );
-            retValue += 1;
-        }
-        else {
-            /*cppcheck-suppress misra-c2012-10.1 */
-            retValue = (qFP16_t)( mulH << 16 ) | (qFP16_t)( mulL >> 16 );
-        }
+    if ( 1U == fp->rounding ) {
+        product += ( product >= 0 ) ? (int64_t)0x8000 : (int64_t)0x7FFF;
+    }
+    /*cppcheck-suppress misra-c2012-10.1 */
+    shifted = product >> 16;
+    if ( ( shifted > (int64_t)qFP16.overflow ) && ( shifted <= (int64_t)qFP16.max ) ) {
+        retValue = (qFP16_t)shifted;
     }
 
     return qFP16_Saturate( retValue, x, y );
@@ -301,52 +262,30 @@ qFP16_t qFP16_Div( const qFP16_t x,
     qFP16_t retValue = fp->min;
 
     if ( 0 != y ) {
-        uint32_t xRem, xDiv, bit = 0x10000U;
+        uint32_t ux = ( x >= 0 ) ? (uint32_t)x : ( 0U - (uint32_t)x );
+        uint32_t uy = ( y >= 0 ) ? (uint32_t)y : ( 0U - (uint32_t)y );
 
-        xRem = (uint32_t)( ( x >= 0 ) ? x : -x );
-        xDiv = (uint32_t)( ( y >= 0 ) ? y : -y );
-
-        while ( xDiv < xRem ) {
-            xDiv <<= 1;
-            bit <<= 1;
-        }
         retValue = qFP16.overflow;
-        /*cstat -MISRAC2012-Rule-14.3_a*/
-        if ( 0U != bit ) { /*MISRAC2012-Rule-14.3_a false positive*/
-        /*cstat +MISRAC2012-Rule-14.3_a*/
-            uint32_t quotient = 0U;
+        if ( (uint64_t)ux < ( (uint64_t)uy << 15U ) ) {
+            uint64_t num = (uint64_t)ux << 16U;
+            uint64_t q = num / (uint64_t)uy;
 
-            if ( 0U != ( xDiv & 0x80000000U ) ) {
-                if ( xRem >= xDiv ) {
-                    quotient |= bit;
-                    xRem -= xDiv;
-                }
-                xDiv >>= 1;
-                bit >>= 1;
-            }
-
-            while ( ( 0U != bit ) && ( 0U != xRem ) ) {
-                if ( xRem >= xDiv ) {
-                    quotient |= bit;
-                    xRem -= xDiv;
-                }
-                xRem <<= 1;
-                bit >>= 1;
-            }
             if ( 1U == fp->rounding ) {
-                if ( xRem >= xDiv ) {
-                    ++quotient;
+                uint64_t rem = num - ( q * (uint64_t)uy );
+                if ( ( rem << 1U ) >= (uint64_t)uy ) {
+                    ++q;
                 }
             }
-
-            retValue = (qFP16_t)quotient;
-            /*cppcheck-suppress misra-c2012-10.8 */
-            if ( 0U != ( (uint32_t)( x ^ y ) & intern.overflow_mask ) ) {
-                if ( quotient == (uint32_t)fp->min ) {
-                    retValue = qFP16.overflow;
-                }
-                else {
-                    retValue = -retValue;
+            if ( q < 0x80000000ULL ) {
+                retValue = (qFP16_t)q;
+                /*cppcheck-suppress misra-c2012-10.8 */
+                if ( 0U != ( ( (uint32_t)x ^ (uint32_t)y ) & intern.overflow_mask ) ) {
+                    if ( (uint32_t)q == (uint32_t)fp->min ) {
+                        retValue = qFP16.overflow;
+                    }
+                    else {
+                        retValue = -retValue;
+                    }
                 }
             }
         }
@@ -369,64 +308,61 @@ qFP16_t qFP16_Mod( const qFP16_t x,
 /*============================================================================*/
 qFP16_t qFP16_Sqrt( qFP16_t x )
 {
+    static const uint16_t rsqrt_lut[ 48 ] = {
+        32268U, 31332U, 30474U, 29682U, 28949U, 28268U, 27632U, 27038U,
+        26481U, 25956U, 25462U, 24994U, 24552U, 24132U, 23733U, 23354U,
+        22992U, 22646U, 22315U, 21999U, 21695U, 21404U, 21124U, 20855U,
+        20596U, 20346U, 20106U, 19873U, 19649U, 19431U, 19221U, 19018U,
+        18821U, 18630U, 18444U, 18264U, 18090U, 17920U, 17755U, 17594U,
+        17438U, 17285U, 17137U, 16992U, 16851U, 16714U, 16579U, 16448U
+    };
     qFP16_t retValue = qFP16.overflow;
 
-    if ( x > 0 ) {
-        uint32_t bit;
-        uint8_t n;
+    if ( 0 == x ) {
         retValue = 0;
-        /*cstat -ATH-shift-bounds -MISRAC2012-Rule-12.2 -CERT-INT34-C_b*/
-        /*cppcheck-suppress [ cert-INT31-c, misra-c2012-12.2, misra-c2012-12.1  ]*/
-        bit = ( 0 != ( x & (qFP16_t)4293918720 ) ) ? ( 1U << 30U ) : ( 1U << 18U );
-        while ( bit > (uint32_t)x ) {
-            bit >>= 2U;
-        }
-
-        for ( n = 0U ; n < 2U ; ++n ) {
-            while ( 0U != bit ) {
-                /*cppcheck-suppress misra-c2012-10.8 */
-                if ( x >= (qFP16_t)( (uint32_t)retValue + bit ) ) {
-                    /*cppcheck-suppress misra-c2012-10.8 */
-                    x -= (qFP16_t)( (uint32_t)retValue + bit );
-                    /*cppcheck-suppress misra-c2012-10.8 */
-                    retValue = (qFP16_t)( ( (uint32_t)retValue >> 1U ) + bit );
-                }
-                else {
-                    /*cppcheck-suppress misra-c2012-10.1 */
-                    retValue = ( retValue >> 1 );
-                }
-                bit >>= 2U;
-            }
-
-            if ( 0U == n ) {
-                if ( x > 65535 ) {
-                    x -= retValue;
-                    /*cppcheck-suppress misra-c2012-10.1 */
-                    x = ( x << 16 ) - qFP16.one_half;
-                    /*cppcheck-suppress misra-c2012-10.1 */
-                    retValue = ( retValue << 16 ) + qFP16.one_half;
-                }
-                else {
-                    x <<= 16;
-                    retValue <<= 16;
-                }
-                /*cppcheck-suppress [ misra-c2012-10.6, misra-c2012-12.2 ] */
-                bit = 1U << 14U;
-            }
-        }
     }
-    if ( ( 1U == fp->rounding ) && ( x > retValue ) ) {
-        ++retValue;
+    else if ( x > 0 ) {
+        uint32_t ux = (uint32_t)x;
+        uint32_t lz = qFP16_clz32( ux );
+        uint32_t s = lz >> 1U;
+        uint32_t m = ux << ( s << 1U );
+        uint32_t idx = ( m >> 26U ) - 16U;
+        uint64_t y = (uint64_t)rsqrt_lut[ idx ] << 16U;
+        uint64_t y2, my2, r, n;
+
+        /* Two Newton-Raphson iterations for 1/sqrt(m) in Q30 */
+        y2 = ( y * y ) >> 30U;
+        my2 = ( (uint64_t)m * y2 ) >> 32U;
+        y = ( y * ( 0xC0000000ULL - my2 ) ) >> 31U;
+
+        y2 = ( y * y ) >> 30U;
+        my2 = ( (uint64_t)m * y2 ) >> 32U;
+        y = ( y * ( 0xC0000000ULL - my2 ) ) >> 31U;
+
+        r = ( ( (uint64_t)m * y ) + ( 1ULL << ( 37U + s ) ) ) >> ( 38U + s );
+        n = (uint64_t)ux << 16U;
+
+        while ( ( ( r + 1ULL ) * ( r + 1ULL ) ) <= n ) {
+            ++r;
+        }
+        while ( ( r * r ) > n ) {
+            --r;
+        }
+        if ( ( 1U == fp->rounding ) && ( ( n - ( r * r ) ) > r ) ) {
+            ++r;
+        }
+        retValue = (qFP16_t)r;
     }
-    /*cstat +ATH-shift-bounds +MISRAC2012-Rule-12.2 +CERT-INT34-C_b*/
-    return (qFP16_t)retValue;
+    else {
+        /* negative input: retValue remains qFP16.overflow */
+    }
+
+    return retValue;
 }
 /*============================================================================*/
 qFP16_t qFP16_Exp( qFP16_t x )
 {
-    qFP16_t retValue, term;
-    bool isNegative;
-    int i;
+    qFP16_t retValue;
 
     if ( 0 == x ) {
         retValue = qFP16.one;
@@ -441,26 +377,31 @@ qFP16_t qFP16_Exp( qFP16_t x )
         retValue = 0;
     }
     else {
-        isNegative = ( x < 0 );
-        if ( isNegative ) {
-            x = -x;
+        /* Range reduction: x = k * ln(2) + r, |r| <= ln(2)/2 in Q32 */
+        /*cppcheck-suppress misra-c2012-10.1 */
+        int32_t k = (int32_t)( ( ( (int64_t)x * (int64_t)94548 ) + 0x80000000LL ) >> 32 );
+        /*cppcheck-suppress misra-c2012-10.1 */
+        int64_t r = ( ( (int64_t)x * 16777216LL ) - ( (int64_t)k * 762123384786LL ) + 128LL ) >> 8;
+        int64_t p;
+        uint64_t y;
+        uint32_t shift;
+
+        /* Degree-8 Taylor polynomial for exp(r) in Q32 */
+        p = 106522LL;                                    /* 1/8! */
+        p = 852176LL     + ( ( p * r ) >> 32 );          /* 1/7! */
+        p = 5965232LL    + ( ( p * r ) >> 32 );          /* 1/6! */
+        p = 35791394LL   + ( ( p * r ) >> 32 );          /* 1/5! */
+        p = 178956971LL  + ( ( p * r ) >> 32 );          /* 1/4! */
+        p = 715827883LL  + ( ( p * r ) >> 32 );          /* 1/3! */
+        p = 2147483648LL + ( ( p * r ) >> 32 );          /* 1/2! */
+        p = 4294967296LL + ( ( p * r ) >> 32 );          /* 1/1! */
+        y = (uint64_t)( 4294967296LL + ( ( p * r ) >> 32 ) );
+
+        shift = (uint32_t)( 16 - k );
+        if ( 1U == fp->rounding ) {
+            y += 1ULL << ( shift - 1U );
         }
-
-        retValue = x + qFP16.one;
-        term = x;
-
-        for ( i = 2 ; i < 30 ; ++i ) {
-            term = qFP16_Mul( term, qFP16_Div( x, qFP16_IntToFP( i ) ) );
-            retValue += term;
-
-            if ( ( term < 500 ) && ( ( i > 15 ) || ( term < 20 ) ) ) {
-                break;
-            }
-        }
-
-        if ( isNegative ) {
-            retValue = qFP16_Div( qFP16.one, retValue );
-        }
+        retValue = (qFP16_t)( y >> shift );
     }
 
     return retValue;
@@ -469,34 +410,15 @@ qFP16_t qFP16_Exp( qFP16_t x )
 qFP16_t qFP16_Log( qFP16_t x )
 {
     qFP16_t retValue = qFP16.overflow;
-    static const qFP16_t e4 = 3578144; /*e^4*/
 
     if ( x > 0 ) {
-        qFP16_t guess = intern.f_2, delta;
-        int scaling = 0, count = 0;
+        uint32_t ux = (uint32_t)x;
+        uint32_t lz = qFP16_clz32( ux );
+        int32_t e = 15 - (int32_t)lz;
+        int64_t ln_m = qFP16_log_mantissa_q31( ux << lz );
+        int64_t val = ( (int64_t)e * 1488522236LL ) + ln_m;
 
-        while ( x > intern.f_100 ) {
-            x = qFP16_Div( x, e4 );
-            scaling += 4;
-        }
-
-        while ( x < qFP16.one ) {
-            x = qFP16_Mul( x, e4 );
-            scaling -= 4;
-        }
-
-        do {
-            qFP16_t e = qFP16_Exp( guess );
-
-            delta = qFP16_Div( x - e , e );
-
-            if ( delta > intern.f_3 ) {
-                delta = intern.f_3;
-            }
-            guess += delta;
-        } while ( ( count++ < 10 ) && ( ( delta > 1 ) || ( delta < -1 ) ) );
-
-        retValue = guess + qFP16_IntToFP( scaling );
+        retValue = qFP16_q31_to_fp( val );
     }
 
     return retValue;
@@ -507,19 +429,15 @@ qFP16_t qFP16_Log2( const qFP16_t x )
     qFP16_t retValue = qFP16.overflow;
 
     if ( x > 0 ) {
-        if ( x < qFP16.one ) {
-            if ( 1 == x ) {
-                retValue = -intern.f_16;
-            }
-            else {
-                qFP16_t inv;
-                inv = qFP16_Div( qFP16.one, x );
-                retValue = -qFP16_log2i( inv );
-            }
-        }
-        else {
-            retValue = qFP16_log2i( x );
-        }
+        uint32_t ux = (uint32_t)x;
+        uint32_t lz = qFP16_clz32( ux );
+        int32_t e = 15 - (int32_t)lz;
+        int64_t ln_m = qFP16_log_mantissa_q31( ux << lz );
+        /*cppcheck-suppress misra-c2012-10.1 */
+        int64_t log2_m = ( ln_m * 3098164009LL ) >> 31;
+        int64_t val = ( (int64_t)e * 2147483648LL ) + log2_m;
+
+        retValue = qFP16_q31_to_fp( val );
     }
     if ( 1U == fp->saturate ) {
         if ( qFP16.overflow == retValue ) {
@@ -914,51 +832,85 @@ qFP16_t qFP16_AToFP( const char *s )
     return retValue;
 }
 /*============================================================================*/
-static qFP16_t qFP16_rs( const qFP16_t x )
+static uint32_t qFP16_clz32( uint32_t x )
+{
+#if defined( __GNUC__ ) || defined( __clang__ )
+    return (uint32_t)__builtin_clz( x );
+#else
+    uint32_t n = 0U;
+
+    if ( 0U == ( x & 0xFFFF0000U ) ) {
+        n += 16U;
+        x <<= 16U;
+    }
+    if ( 0U == ( x & 0xFF000000U ) ) {
+        n += 8U;
+        x <<= 8U;
+    }
+    if ( 0U == ( x & 0xF0000000U ) ) {
+        n += 4U;
+        x <<= 4U;
+    }
+    if ( 0U == ( x & 0xC0000000U ) ) {
+        n += 2U;
+        x <<= 2U;
+    }
+    if ( 0U == ( x & 0x80000000U ) ) {
+        n += 1U;
+    }
+
+    return n;
+#endif
+}
+/*============================================================================*/
+static int64_t qFP16_log_mantissa_q31( const uint32_t m )
+{
+    /* Reciprocals round(2^31 / (1 + i/16)) and exact -ln(r_i / 2^31) in Q31 */
+    static const uint32_t r_tab[ 17 ] = {
+        2147483648U, 2021161080U, 1908874354U, 1808407283U,
+        1717986918U, 1636178018U, 1561806289U, 1493901668U,
+        1431655765U, 1374389535U, 1321528399U, 1272582903U,
+        1227133513U, 1184818564U, 1145324612U, 1108378657U,
+        1073741824U
+    };
+    static const int32_t l_tab[ 17 ] = {
+        0,          130190385,  252937143,  369045616,
+        479197128,  583973207,  683874181,  779333614,
+        870729690,  958394255,  1042620095, 1123666832,
+        1201765754, 1277123790, 1349926818, 1420342425,
+        1488522236
+    };
+    uint32_t idx = ( ( m - 0x80000000U ) + 0x04000000U ) >> 27U;
+    uint64_t prod = ( (uint64_t)m * (uint64_t)r_tab[ idx ] ) >> 31U;
+    int64_t z = (int64_t)prod - 2147483648LL;
+    int64_t p;
+
+    /* Degree-4 Horner for ln(1 + z) on |z| <= 1/32 in Q31 */
+    p = -536870912LL;
+    /*cppcheck-suppress misra-c2012-10.1 */
+    p = 715827883LL   + ( ( p * z ) >> 31 );
+    /*cppcheck-suppress misra-c2012-10.1 */
+    p = -1073741824LL + ( ( p * z ) >> 31 );
+    /*cppcheck-suppress misra-c2012-10.1 */
+    p = 2147483648LL  + ( ( p * z ) >> 31 );
+
+    /*cppcheck-suppress misra-c2012-10.1 */
+    return (int64_t)l_tab[ idx ] + ( ( p * z ) >> 31 );
+}
+/*============================================================================*/
+static qFP16_t qFP16_q31_to_fp( const int64_t val )
 {
     qFP16_t retValue;
 
     if ( 1U == fp->rounding ) {
+        int64_t rounded = val + ( ( val >= 0 ) ? (int64_t)0x4000 : (int64_t)0x3FFF );
         /*cppcheck-suppress misra-c2012-10.1 */
-        retValue = ( x >> 1U ) + ( x & 1 );
+        retValue = (qFP16_t)( rounded >> 15 );
     }
     else {
         /*cppcheck-suppress misra-c2012-10.1 */
-        retValue = x >> 1;
-    }
-
-    return retValue;
-}
-/*============================================================================*/
-static qFP16_t qFP16_log2i( qFP16_t x )
-{
-    qFP16_t retValue = 0;
-
-    while ( x >= intern.f_2 ) {
-        ++retValue;
-        x = qFP16_rs( x );
-    }
-
-    if ( 0 == x ) {
-        /*cppcheck-suppress misra-c2012-10.1 */
-        retValue = retValue << 16;
-    }
-    else {
-        int i;
-        for ( i = 16 ; i > 0 ; --i ) {
-            x = qFP16_Mul( x, x );
-            retValue <<= 1;
-            if ( x >= intern.f_2 ) {
-                retValue |= 1;
-                x = qFP16_rs( x );
-            }
-        }
-        if ( 1U == fp->rounding ) {
-            x = qFP16_Mul( x, x );
-            if ( x >= intern.f_2 ) {
-                ++retValue;
-            }
-        }
+        retValue = ( val >= 0 ) ? (qFP16_t)( val >> 15 )
+                                : -(qFP16_t)( ( -val ) >> 15 );
     }
 
     return retValue;
